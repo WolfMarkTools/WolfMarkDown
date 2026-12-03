@@ -1,5 +1,9 @@
-const OPEN = /^(\s*)(`{3,}|~{3,})(.*)$/;
+const OPEN = /^(\s*)(`{3,}|~{3,})/;
 const CLOSE = /^(\s*)(`{3,}|~{3,})[ \t]*$/;
+const LIST_ITEM = /^(\s*)([-*+]|\d{1,9}[.)])([ \t]*)/;
+// Characters `.` never matches. Rejecting them on the remainder keeps the
+// semantics of a `(.*)$` tail without its quadratic backtracking.
+const LINE_TERMINATOR = /[\r\u2028\u2029]/;
 
 function leadingIndent(line) {
   let indent = 0;
@@ -15,7 +19,8 @@ function openingFence(line) {
   const match = line.match(OPEN);
   if (!match) return null;
   const marker = match[2];
-  const info = match[3] ?? "";
+  const info = line.slice(match[0].length);
+  if (LINE_TERMINATOR.test(info)) return null;
   if (marker.startsWith("`") && info.includes("`")) return null;
   return { char: marker[0], length: marker.length, indent: leadingIndent(line) };
 }
@@ -30,31 +35,59 @@ function columnWidth(text, start = 0) {
 }
 
 function listContentIndent(line) {
-  const match = line.match(/^(\s*)([-*+]|\d{1,9}[.)])([ \t]*)(.*)$/);
+  const match = line.match(LIST_ITEM);
   if (!match) return null;
-  if (match[3].length === 0 && match[4].length > 0) return null;
+  const rest = line.slice(match[0].length);
+  if (LINE_TERMINATOR.test(rest)) return null;
+  if (match[3].length === 0 && rest.length > 0) return null;
   const markerStart = columnWidth(match[1]);
   const afterMarker = markerStart + match[2].length;
   const padding = match[3].length === 0 ? 1 : columnWidth(match[3], afterMarker) - afterMarker;
   return afterMarker + padding;
 }
 
-function fenceAllowedAt(lines, index) {
-  const indent = leadingIndent(lines[index]);
-  if (indent <= 3) return true;
-  for (let cursor = index - 1; cursor >= 0; cursor -= 1) {
-    const previous = lines[cursor];
-    if (previous.trim() === "") continue;
-    if (leadingIndent(previous) >= indent) continue;
-    const contentIndent = listContentIndent(previous);
-    if (contentIndent == null) return false;
-    return indent <= contentIndent + 3;
-  }
-  return false;
+function fitsUnder(parent, indent) {
+  if (parent.contentIndent === undefined) parent.contentIndent = listContentIndent(parent.line);
+  return parent.contentIndent != null && indent <= parent.contentIndent + 3;
 }
 
-function closingFence(line, open, lines, index) {
-  if (!fenceAllowedAt(lines, index)) return false;
+function nearestShallower(parents, indent) {
+  let low = 0;
+  let high = parents.length;
+  while (low < high) {
+    const middle = (low + high) >> 1;
+    if (parents[middle].indent < indent) low = middle + 1;
+    else high = middle;
+  }
+  return low > 0 ? parents[low - 1] : null;
+}
+
+// An indented line may hold a fence only when the nearest earlier non-blank
+// line with a smaller indent is a list item whose content it sits inside.
+// `parents` keeps candidate lines with strictly increasing indents, so each
+// line is pushed and popped once instead of rescanning the whole prefix.
+function fenceAllowance(lines) {
+  const allowed = Array.from({ length: lines.length }, () => false);
+  const parents = [];
+  for (let index = 0; index < lines.length; index += 1) {
+    const line = lines[index];
+    const indent = leadingIndent(line);
+    const blank = line.trim() === "";
+    if (!blank) {
+      while (parents.length > 0 && parents[parents.length - 1].indent >= indent) parents.pop();
+    }
+    if (indent <= 3) {
+      allowed[index] = true;
+    } else {
+      const parent = blank ? nearestShallower(parents, indent) : parents[parents.length - 1];
+      allowed[index] = parent != null && fitsUnder(parent, indent);
+    }
+    if (!blank) parents.push({ line, indent, contentIndent: undefined });
+  }
+  return allowed;
+}
+
+function closingFence(line, open) {
   const match = line.match(CLOSE);
   if (!match) return false;
   if (leadingIndent(line) > open.indent + 3) return false;
@@ -64,6 +97,7 @@ function closingFence(line, open, lines, index) {
 
 export function lineFenceStates(text) {
   const lines = text.split("\n");
+  const allowed = fenceAllowance(lines);
   const inside = Array.from({ length: lines.length }, () => false);
   let open = null;
   let openLine = 0;
@@ -71,12 +105,12 @@ export function lineFenceStates(text) {
     const line = lines[index];
     if (open) {
       inside[index] = true;
-      if (closingFence(line, open, lines, index)) {
+      if (allowed[index] && closingFence(line, open)) {
         open = null;
       }
       continue;
     }
-    if (!fenceAllowedAt(lines, index)) continue;
+    if (!allowed[index]) continue;
     const next = openingFence(line);
     if (next) {
       open = next;

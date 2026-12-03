@@ -184,6 +184,7 @@ export function checkOrdinalPreservation(snapshotText, candidateText, options = 
   }
   const candidateRuns = extractOrdinalRuns(candidateText);
   const candidateHeadingPaths = headingPathKeys(candidateText);
+  const candidateAnchors = new Set(candidateRuns.flatMap((candidate) => candidate.items.map((item) => item.anchor)));
   const issues = [];
   const warnings = [];
   let itemsChecked = 0;
@@ -197,9 +198,7 @@ export function checkOrdinalPreservation(snapshotText, candidateText, options = 
     );
     const threshold = Math.max(1, Math.ceil(run.count / 2));
     if (best == null || best.score < threshold) {
-      const anywhere = candidateRuns.some((candidate) =>
-        candidate.items.some((item) => anchors.includes(item.anchor)),
-      );
+      const anywhere = anchors.some((anchor) => candidateAnchors.has(anchor));
       if (!anywhere) {
         issues.push(
           createIssue(
@@ -242,22 +241,21 @@ export function checkOrdinalPreservation(snapshotText, candidateText, options = 
     // source run; sibling lists in the same section must not combine to
     // complete a partial match.
     const pool = [best.run];
-    const poolItems = [];
+    // Each anchor's unconsumed pool items, in pool order.
+    const poolItemsByAnchor = new Map();
     for (const candidate of pool) {
       for (const item of candidate.items) {
-        poolItems.push({ anchor: item.anchor, position: item.position, run: candidate });
+        const entry = { anchor: item.anchor, position: item.position, run: candidate };
+        const queue = poolItemsByAnchor.get(item.anchor);
+        if (queue == null) poolItemsByAnchor.set(item.anchor, { items: [entry], next: 0 });
+        else queue.items.push(entry);
       }
     }
-    const consumed = new Set();
     for (const sourceItem of run.items) {
       itemsChecked += 1;
-      const index = poolItems.findIndex(
-        (item, itemIndex) => !consumed.has(itemIndex) && item.anchor === sourceItem.anchor,
-      );
-      if (index === -1) {
-        const elsewhere = candidateRuns.some((candidate) =>
-          candidate.items.some((item) => item.anchor === sourceItem.anchor),
-        );
+      const queue = poolItemsByAnchor.get(sourceItem.anchor);
+      if (queue == null || queue.next >= queue.items.length) {
+        const elsewhere = candidateAnchors.has(sourceItem.anchor);
         if (elsewhere) {
           issues.push(
             createIssue(
@@ -279,8 +277,8 @@ export function checkOrdinalPreservation(snapshotText, candidateText, options = 
         }
         continue;
       }
-      consumed.add(index);
-      const found = poolItems[index];
+      const found = queue.items[queue.next];
+      queue.next += 1;
       if (found.position !== sourceItem.position) {
         issues.push(
           createIssue(

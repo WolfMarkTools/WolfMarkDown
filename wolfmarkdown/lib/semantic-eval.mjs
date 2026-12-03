@@ -22,11 +22,6 @@ function escapeRegExp(value) {
   return String(value).replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
 }
 
-function lineHasToken(line, token) {
-  const escaped = escapeRegExp(token);
-  return new RegExp(`(?<![\\w.-])${escaped}(?![\\w.-])`, "u").test(line);
-}
-
 function nonEmptyLines(text) {
   return text.split(/\r?\n/u).flatMap((line, index) => {
     const trimmed = line.trim();
@@ -39,31 +34,150 @@ function recordTokens(record) {
   return (Array.isArray(record) ? record : [record]).map((token) => String(token)).filter(Boolean);
 }
 
+const WORD_CHAR = /[\w.-]/u;
+const WORD_RUN = /[\w.-]+/gu;
+const WHITESPACE = /\s/u;
+const BULLET_PREFIX = /^[-*+] \S/u;
+
+// A bounded token occurrence cannot start or end inside a run of [\w.-], so
+// every maximal [\w.-] run of the token is also a maximal run of any line
+// that contains it. Indexing lines by those runs narrows the candidates
+// without changing which lines match.
+function indexWordRuns(lines) {
+  const index = new Map();
+  lines.forEach((line, position) => {
+    for (const [run] of line.text.matchAll(WORD_RUN)) {
+      const postings = index.get(run);
+      if (postings == null) index.set(run, [position]);
+      else if (postings.at(-1) !== position) postings.push(position);
+    }
+  });
+  return index;
+}
+
+// Prefixed records whose tokens contain no whitespace are found by walking a
+// trie of their joined tokens from the start of each line, so the cost is
+// linear in the candidate and record text however the records are shaped.
+function matchPrefixedRecords(lines, keys) {
+  const root = { children: new Map(), key: null };
+  for (const key of keys) {
+    let node = root;
+    for (let index = 0; index < key.joined.length; index += 1) {
+      const char = key.joined[index];
+      let child = node.children.get(char);
+      if (child == null) {
+        child = { children: new Map(), key: null };
+        node.children.set(char, child);
+      }
+      node = child;
+    }
+    node.key = key;
+  }
+
+  const walk = (text, position) => {
+    let node = root;
+    let index = 0;
+    while (node != null) {
+      if (node.key != null && (index === text.length || !WORD_CHAR.test(text[index]))) {
+        if (node.key.matches.at(-1) !== position) node.key.matches.push(position);
+      }
+      if (index === text.length) return;
+      if (WHITESPACE.test(text[index])) {
+        while (index < text.length && WHITESPACE.test(text[index])) index += 1;
+        node = node.children.get(" ");
+      } else {
+        node = node.children.get(text[index]);
+        index += 1;
+      }
+    }
+  };
+
+  lines.forEach((line, position) => {
+    walk(line.text, position);
+    if (BULLET_PREFIX.test(line.text)) walk(line.text.slice(2), position);
+  });
+}
+
+function matchRecordsByIndex(lines, keys, requirePrefix) {
+  const runIndex = indexWordRuns(lines);
+  const tokenPatterns = new Map();
+  const tokenPattern = (token) => {
+    let pattern = tokenPatterns.get(token);
+    if (pattern == null) {
+      pattern = new RegExp(`(?<![\\w.-])${escapeRegExp(token)}(?![\\w.-])`, "u");
+      tokenPatterns.set(token, pattern);
+    }
+    return pattern;
+  };
+
+  for (const key of keys) {
+    let candidates = null;
+    for (const token of key.tokens) {
+      for (const [run] of token.matchAll(WORD_RUN)) {
+        const postings = runIndex.get(run) ?? [];
+        if (candidates == null || postings.length < candidates.length) candidates = postings;
+      }
+    }
+    const prefix = requirePrefix
+      ? new RegExp(`^(?:[-*+] )?${key.tokens.map(escapeRegExp).join("\\s+")}(?![\\w.-])`, "u")
+      : null;
+    const patterns = key.tokens.map(tokenPattern);
+    const test = (position) => {
+      const { text } = lines[position];
+      return (prefix == null || prefix.test(text)) && patterns.every((pattern) => pattern.test(text));
+    };
+    if (candidates == null) {
+      for (let position = 0; position < lines.length; position += 1) {
+        if (test(position)) key.matches.push(position);
+      }
+    } else {
+      for (const position of candidates) {
+        if (test(position)) key.matches.push(position);
+      }
+    }
+  }
+}
+
 export function evaluateRecordBoundaries(candidateText, records = [], { requirePrefix = false } = {}) {
   const lines = nonEmptyLines(candidateText);
   const assigned = [];
+  const claimed = new Set();
   const errors = [];
   const results = [];
 
-  for (const record of records) {
+  // Identical records share one key: its matching lines are computed once and
+  // its cursor only moves past lines that later records have claimed.
+  const keys = new Map();
+  const recordKeys = records.map((record) => {
     const tokens = recordTokens(record);
+    if (tokens.length === 0) return { tokens, key: null };
+    const id = JSON.stringify(tokens);
+    let key = keys.get(id);
+    if (key == null) {
+      key = { tokens, joined: tokens.join(" "), matches: [], cursor: 0 };
+      keys.set(id, key);
+    }
+    return { tokens, key };
+  });
+  const trieKeys = [];
+  const indexedKeys = [];
+  for (const key of keys.values()) {
+    if (requirePrefix && !key.tokens.some((token) => WHITESPACE.test(token))) trieKeys.push(key);
+    else indexedKeys.push(key);
+  }
+  if (trieKeys.length > 0) matchPrefixedRecords(lines, trieKeys);
+  if (indexedKeys.length > 0) matchRecordsByIndex(lines, indexedKeys, requirePrefix);
+
+  for (const { tokens, key } of recordKeys) {
     const label = tokens.join(" ");
-    const prefix = requirePrefix
-      ? new RegExp(`^(?:[-*+] )?${tokens.map(escapeRegExp).join("\\s+")}(?![\\w.-])`, "u")
-      : null;
-    if (tokens.length === 0) {
+    if (key == null) {
       results.push({ label, line: null, error: null });
       continue;
     }
-    let found = -1;
-    for (const line of lines) {
-      if (assigned.includes(line.lineNumber)) continue;
-      if (prefix && !prefix.test(line.text)) continue;
-      if (tokens.every((token) => lineHasToken(line.text, token))) {
-        found = line.lineNumber;
-        break;
-      }
+    while (key.cursor < key.matches.length && claimed.has(lines[key.matches[key.cursor]].lineNumber)) {
+      key.cursor += 1;
     }
+    const found = key.cursor < key.matches.length ? lines[key.matches[key.cursor]].lineNumber : -1;
     if (found === -1) {
       const error = `Record does not survive on its own line: ${label}`;
       errors.push(error);
@@ -77,6 +191,7 @@ export function evaluateRecordBoundaries(candidateText, records = [], { requireP
       continue;
     }
     assigned.push(found);
+    claimed.add(found);
     results.push({ label, line: found, error: null });
   }
 

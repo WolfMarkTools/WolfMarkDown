@@ -10,7 +10,11 @@ export async function inspectDependencies(canonicalDir) {
   }
 
   const errors = [];
-  for (const [name, expected] of Object.entries(manifest.dependencies ?? {})) {
+  // Overrides pin transitive packages that dependencies would otherwise resolve
+  // to a vulnerable release, so a stale copy of one needs repair too.
+  const overrides = Object.entries(manifest.overrides ?? {}).filter(([, version]) => typeof version === "string");
+  const required = { ...Object.fromEntries(overrides), ...manifest.dependencies };
+  for (const [name, expected] of Object.entries(required)) {
     try {
       const installed = JSON.parse(await readFile(join(canonicalDir, "node_modules", name, "package.json"), "utf8"));
       if (installed.version !== expected) {

@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 
-import { readFile } from "node:fs/promises";
+import { readRegularFileText } from "../lib/publish.mjs";
 import { evaluateSemanticProperties } from "../lib/semantic-eval.mjs";
 import { loadJson } from "../lib/paths.mjs";
 
@@ -47,8 +47,8 @@ async function main(argv) {
   if (!properties) throw new Error(`Unknown semantic evaluation case: ${parsed.caseName}`);
   const [sourcePath, candidatePath] = parsed.positionals;
   const [sourceText, candidateText] = await Promise.all([
-    readFile(sourcePath, "utf8"),
-    readFile(candidatePath, "utf8"),
+    readRegularFileText(sourcePath, { label: "Source" }),
+    readRegularFileText(candidatePath, { label: "Candidate" }),
   ]);
   const result = evaluateSemanticProperties(sourceText, candidateText, properties);
   if (parsed.json) {

@@ -1,12 +1,13 @@
 import { createHash, randomBytes } from "node:crypto";
 import lockfile from "proper-lockfile";
-import { lstat, mkdir, open, readFile, realpath, rename, unlink } from "node:fs/promises";
+import { constants as fsConstants } from "node:fs";
+import { lstat, mkdir, open, realpath, rename, unlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, basename, join, resolve } from "node:path";
 
-async function lstatOrNull(path) {
+async function lstatOrNull(path, options = {}) {
   try {
-    return await lstat(path);
+    return await lstat(path, options);
   } catch (error) {
     if (error?.code === "ENOENT") return null;
     throw error;
@@ -41,13 +42,15 @@ async function benignSymlinkAncestors() {
   return allowed;
 }
 
-export async function assertRegularFileOrMissing(path, label = "Destination") {
+async function inspectRegularFileOrMissing(path, label, statOptions = {}) {
   const absolute = resolve(path);
   const benign = await benignSymlinkAncestors();
   let current = absolute;
   let first = true;
+  let target = null;
   while (true) {
-    const info = await lstatOrNull(current);
+    const info = await lstatOrNull(current, statOptions);
+    if (first) target = info;
     if (info?.isSymbolicLink() && (first || !benign.has(current))) {
       throw new Error(
         first
@@ -64,6 +67,59 @@ export async function assertRegularFileOrMissing(path, label = "Destination") {
     if (parent === current) break;
     first = false;
     current = parent;
+  }
+  return target;
+}
+
+export async function assertRegularFileOrMissing(path, label = "Destination") {
+  await inspectRegularFileOrMissing(path, label);
+}
+
+export const MAX_INPUT_BYTES = 16 * 1024 * 1024;
+const READ_CHUNK_BYTES = 64 * 1024;
+
+const NO_FOLLOW_READ_FLAGS =
+  fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0) | (fsConstants.O_NOCTTY ?? 0);
+
+export function inputTooLarge(label, maxBytes) {
+  return new Error(`${label} is too large: it exceeds the ${maxBytes}-byte input limit; refusing to read it.`);
+}
+
+// The path is authorised by the ancestor walk, and the descriptor is opened
+// without following a final symlink. Its identity must match the authorised
+// entry, so a path swapped between the walk and the open is refused, and the
+// read stops at maxBytes even if the file keeps growing.
+export async function readRegularFileText(path, { label = "Input", maxBytes = MAX_INPUT_BYTES } = {}) {
+  const authorised = await inspectRegularFileOrMissing(path, label, { bigint: true });
+  if (!authorised) {
+    throw Object.assign(new Error(`${label} does not exist: ${path}`), { code: "ENOENT" });
+  }
+  let handle;
+  try {
+    handle = await open(path, NO_FOLLOW_READ_FLAGS);
+  } catch (error) {
+    if (error?.code === "ELOOP") throw new Error(`${label} is a symlink and will not be followed: ${path}`);
+    throw error;
+  }
+  try {
+    const opened = await handle.stat({ bigint: true });
+    if (!opened.isFile() || opened.dev !== authorised.dev || opened.ino !== authorised.ino) {
+      throw new Error(`${label} changed while it was being opened; refusing to read: ${path}`);
+    }
+    if (opened.size > BigInt(maxBytes)) throw inputTooLarge(label, maxBytes);
+    const chunks = [];
+    let length = 0;
+    while (true) {
+      const chunk = Buffer.allocUnsafe(Math.min(READ_CHUNK_BYTES, maxBytes + 1 - length));
+      const { bytesRead } = await handle.read(chunk, 0, chunk.length, null);
+      if (bytesRead === 0) break;
+      chunks.push(chunk.subarray(0, bytesRead));
+      length += bytesRead;
+      if (length > maxBytes) throw inputTooLarge(label, maxBytes);
+    }
+    return Buffer.concat(chunks, length).toString("utf8");
+  } finally {
+    await handle.close();
   }
 }
 
@@ -93,7 +149,7 @@ export async function assertDistinctPath(output, sources, message) {
 
 async function readUtf8OrNull(path) {
   try {
-    return await readFile(path, "utf8");
+    return await readRegularFileText(path, { label: "Destination" });
   } catch (error) {
     if (error?.code !== "ENOENT") throw error;
     return null;
@@ -262,7 +318,7 @@ export async function publishNewFile(dest, candidateText, verify, { replace = fa
   if (existing && !replace) {
     throw new Error(`Destination exists and replacement was not authorised: ${dest}`);
   }
-  const snapshot = existing ? await readFile(dest, "utf8") : null;
+  const snapshot = existing ? await readRegularFileText(dest, { label: "Destination" }) : null;
   const result = await verify(candidateText);
   if (!result.ok) {
     return { ok: false, errors: result.errors ?? ["Verification failed."] };

@@ -85,7 +85,10 @@ function contextFor(headings, offset) {
 // and heading context. Runs with fewer than two identified items are
 // ignored: a single ordered item carries no sequence to preserve.
 export function extractOrdinalRuns(text) {
-  const { tree } = parseMarkdown(text);
+  return ordinalRunsOf(parseMarkdown(text).tree);
+}
+
+function ordinalRunsOf(tree) {
   const headings = collectHeadings(tree);
   const runs = [];
   visit(tree, "list", (node) => {
@@ -118,8 +121,7 @@ function headingPathKey(run) {
 
 // Every heading ancestry chain present in a document, used to decide whether
 // a section still exists in the candidate.
-function headingPathKeys(text) {
-  const { tree } = parseMarkdown(text);
+function headingPathKeys(tree) {
   const paths = new Set();
   const stack = [];
   for (const heading of collectHeadings(tree)) {
@@ -139,38 +141,132 @@ function sectionLabel(run) {
   return heading ? ` in section "${heading}"` : "";
 }
 
-function longestCommonSubsequenceLength(left, right) {
-  if (left.length === 0 || right.length === 0) return 0;
-  let previous = new Array(right.length + 1).fill(0);
-  for (let i = 1; i <= left.length; i += 1) {
-    const current = new Array(right.length + 1).fill(0);
-    for (let j = 1; j <= right.length; j += 1) {
-      current[j] =
-        left[i - 1] === right[j - 1]
-          ? previous[j - 1] + 1
-          : Math.max(previous[j], current[j - 1]);
-    }
-    previous = current;
+// Upper bound on the anchor comparisons one ordinal preservation check may
+// perform across all of its lists. Identical and lightly edited lists stay
+// far below it at any length; a comparison that would exceed it fails the
+// check with a limit issue instead of stalling verification.
+export const MAX_ORDINAL_COMPARISON_WORK = 4_000_000;
+
+function createWorkBudget(limit) {
+  let remaining = limit;
+  return {
+    limit,
+    spend(amount) {
+      remaining -= amount;
+      return remaining >= 0;
+    },
+  };
+}
+
+// Exact longest-common-subsequence length. The shared prefix and suffix are
+// matched directly; the remaining middle uses Hunt–Szymanski (the longest
+// strictly increasing run of matching right-hand positions), whose cost is
+// the number of matching anchor pairs rather than the product of the list
+// lengths. Returns null when that cost would exceed the budget.
+function longestCommonSubsequenceLength(left, right, budget) {
+  const shorter = Math.min(left.length, right.length);
+  let prefix = 0;
+  while (prefix < shorter && left[prefix] === right[prefix]) prefix += 1;
+  let suffix = 0;
+  while (
+    suffix < shorter - prefix &&
+    left[left.length - 1 - suffix] === right[right.length - 1 - suffix]
+  ) {
+    suffix += 1;
   }
-  return previous[right.length];
+  const leftEnd = left.length - suffix;
+  const rightEnd = right.length - suffix;
+  if (prefix === leftEnd || prefix === rightEnd) return prefix + suffix;
+
+  if (!budget.spend(leftEnd - prefix + rightEnd - prefix)) return null;
+  const positions = new Map();
+  for (let j = prefix; j < rightEnd; j += 1) {
+    const list = positions.get(right[j]);
+    if (list) list.push(j);
+    else positions.set(right[j], [j]);
+  }
+  let pairs = 0;
+  for (let i = prefix; i < leftEnd; i += 1) pairs += positions.get(left[i])?.length ?? 0;
+  if (!budget.spend(pairs)) return null;
+
+  const tails = [];
+  for (let i = prefix; i < leftEnd; i += 1) {
+    const matches = positions.get(left[i]);
+    if (!matches) continue;
+    for (let k = matches.length - 1; k >= 0; k -= 1) {
+      const position = matches[k];
+      let low = 0;
+      let high = tails.length;
+      while (low < high) {
+        const middle = (low + high) >>> 1;
+        if (tails[middle] < position) low = middle + 1;
+        else high = middle;
+      }
+      tails[low] = position;
+    }
+  }
+  return prefix + suffix + tails.length;
+}
+
+// Unclaimed candidate runs grouped by heading path, in document order. A
+// claimed run is unlinked so later lookups never revisit it.
+function indexCandidateRuns(candidateRuns) {
+  const groups = new Map();
+  for (const run of candidateRuns) {
+    const key = headingPathKey(run);
+    let group = groups.get(key);
+    if (!group) {
+      group = { head: null, tail: null };
+      groups.set(key, group);
+    }
+    const node = {
+      run,
+      anchors: run.items.map((item) => item.anchor),
+      group,
+      previous: group.tail,
+      next: null,
+    };
+    if (group.tail) group.tail.next = node;
+    else group.head = node;
+    group.tail = node;
+  }
+  return groups;
+}
+
+function claimCandidate(node) {
+  const { group } = node;
+  if (node.previous) node.previous.next = node.next;
+  else group.head = node.next;
+  if (node.next) node.next.previous = node.previous;
+  else group.tail = node.previous;
 }
 
 // Correspondence is restricted to candidate runs in the same heading
 // context: a lookalike list in another section must not be able to satisfy
-// a sequence whose own context cannot be confirmed.
-function bestCorrespondence(sourceRun, candidateRuns) {
-  const anchors = sourceRun.items.map((item) => item.anchor);
-  const contextKey = headingPathKey(sourceRun);
+// a sequence whose own context cannot be confirmed. The earliest candidate
+// with the highest score wins.
+function bestCorrespondence(sourceRun, anchors, groups, budget) {
+  const group = groups.get(headingPathKey(sourceRun));
   let best = null;
-  for (const run of candidateRuns) {
-    if (headingPathKey(run) !== contextKey) continue;
-    const score = longestCommonSubsequenceLength(
-      anchors,
-      run.items.map((item) => item.anchor),
-    );
-    if (best == null || score > best.score) best = { run, score };
+  for (let node = group?.head ?? null; node != null; node = node.next) {
+    if (!budget.spend(1)) return { exceeded: true };
+    if (best != null && Math.min(anchors.length, node.anchors.length) <= best.score) continue;
+    const score = longestCommonSubsequenceLength(anchors, node.anchors, budget);
+    if (score == null) return { exceeded: true };
+    if (best == null || score > best.score) best = { run: node.run, node, score };
+    if (score === anchors.length) break;
   }
   return best;
+}
+
+function anchorQueues(items) {
+  const queues = new Map();
+  items.forEach((item, index) => {
+    const queue = queues.get(item.anchor);
+    if (queue) queue.indices.push(index);
+    else queues.set(item.anchor, { indices: [index], head: 0 });
+  });
+  return queues;
 }
 
 export function checkOrdinalPreservation(snapshotText, candidateText, options = {}) {
@@ -182,24 +278,38 @@ export function checkOrdinalPreservation(snapshotText, candidateText, options = 
       run.context.some((entry) => entry.normalised === wanted),
     );
   }
-  const candidateRuns = extractOrdinalRuns(candidateText);
-  const candidateHeadingPaths = headingPathKeys(candidateText);
+  const { tree: candidateTree } = parseMarkdown(candidateText);
+  const candidateRuns = ordinalRunsOf(candidateTree);
+  const candidateHeadingPaths = headingPathKeys(candidateTree);
+  const candidateAnchors = new Set();
+  for (const candidate of candidateRuns) {
+    for (const item of candidate.items) candidateAnchors.add(item.anchor);
+  }
+  const groups = indexCandidateRuns(candidateRuns);
+  const budget = createWorkBudget(options.maxComparisonWork ?? MAX_ORDINAL_COMPARISON_WORK);
   const issues = [];
   const warnings = [];
   let itemsChecked = 0;
-  const claimed = new Set();
+  let limitExceeded = false;
 
   for (const run of sourceRuns) {
     const anchors = run.items.map((item) => item.anchor);
-    const best = bestCorrespondence(
-      run,
-      candidateRuns.filter((candidate) => !claimed.has(candidate)),
-    );
+    const best = bestCorrespondence(run, anchors, groups, budget);
+    if (best?.exceeded) {
+      limitExceeded = true;
+      issues.push(
+        createIssue(
+          "ordinals",
+          `Ordered list starting at line ${run.line} could not be compared: ordinal preservation exceeded its limit of ` +
+            `${budget.limit} anchor comparisons. Split very long or heavily repeated ordered lists, or reconcile the change deliberately.`,
+          { line: run.line },
+        ),
+      );
+      break;
+    }
     const threshold = Math.max(1, Math.ceil(run.count / 2));
     if (best == null || best.score < threshold) {
-      const anywhere = candidateRuns.some((candidate) =>
-        candidate.items.some((item) => anchors.includes(item.anchor)),
-      );
+      const anywhere = anchors.some((anchor) => candidateAnchors.has(anchor));
       if (!anywhere) {
         issues.push(
           createIssue(
@@ -236,28 +346,24 @@ export function checkOrdinalPreservation(snapshotText, candidateText, options = 
 
     // Each candidate list can correspond to at most one source sequence, so
     // a single surviving lookalike cannot satisfy two source runs.
-    claimed.add(best.run);
+    claimCandidate(best.node);
 
     // Item lookups are confined to the candidate list selected for this
     // source run; sibling lists in the same section must not combine to
-    // complete a partial match.
-    const pool = [best.run];
-    const poolItems = [];
-    for (const candidate of pool) {
-      for (const item of candidate.items) {
-        poolItems.push({ anchor: item.anchor, position: item.position, run: candidate });
-      }
-    }
-    const consumed = new Set();
+    // complete a partial match. Each source item takes the earliest
+    // unconsumed candidate item with the same anchor.
+    const poolItems = best.run.items.map((item) => ({
+      anchor: item.anchor,
+      position: item.position,
+      run: best.run,
+    }));
+    const queues = anchorQueues(poolItems);
     for (const sourceItem of run.items) {
       itemsChecked += 1;
-      const index = poolItems.findIndex(
-        (item, itemIndex) => !consumed.has(itemIndex) && item.anchor === sourceItem.anchor,
-      );
+      const queue = queues.get(sourceItem.anchor);
+      const index = queue && queue.head < queue.indices.length ? queue.indices[queue.head] : -1;
       if (index === -1) {
-        const elsewhere = candidateRuns.some((candidate) =>
-          candidate.items.some((item) => item.anchor === sourceItem.anchor),
-        );
+        const elsewhere = candidateAnchors.has(sourceItem.anchor);
         if (elsewhere) {
           issues.push(
             createIssue(
@@ -279,7 +385,7 @@ export function checkOrdinalPreservation(snapshotText, candidateText, options = 
         }
         continue;
       }
-      consumed.add(index);
+      queue.head += 1;
       const found = poolItems[index];
       if (found.position !== sourceItem.position) {
         issues.push(
@@ -300,6 +406,7 @@ export function checkOrdinalPreservation(snapshotText, candidateText, options = 
     warnings,
     runsChecked: sourceRuns.length,
     itemsChecked,
+    limitExceeded,
   };
 }
 

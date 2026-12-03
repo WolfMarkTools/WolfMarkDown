@@ -22,9 +22,8 @@ function escapeRegExp(value) {
   return String(value).replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
 }
 
-function lineHasToken(line, token) {
-  const escaped = escapeRegExp(token);
-  return new RegExp(`(?<![\\w.-])${escaped}(?![\\w.-])`, "u").test(line);
+function tokenPattern(token) {
+  return new RegExp(`(?<![\\w.-])${escapeRegExp(token)}(?![\\w.-])`, "u");
 }
 
 function nonEmptyLines(text) {
@@ -39,30 +38,121 @@ function recordTokens(record) {
   return (Array.isArray(record) ? record : [record]).map((token) => String(token)).filter(Boolean);
 }
 
-export function evaluateRecordBoundaries(candidateText, records = [], { requirePrefix = false } = {}) {
+// Upper bound on candidate lines tested against records in one evaluation.
+// Records that survive in order are each matched on the first line tested;
+// an evaluation that would exceed the bound fails with a limit error
+// instead of stalling verification.
+export const MAX_RECORD_LINE_CHECKS = 1_000_000;
+
+const LEADING_WORD = /^\S*/u;
+const BULLET = /^[-*+] /u;
+
+// The lines a prefixed record can match, keyed by the first word at each
+// offset the prefix may start from (the line start, or after a bullet).
+function indexByLeadingWord(lines) {
+  const index = new Map();
+  const add = (key, line) => {
+    if (!key) return;
+    const bucket = index.get(key);
+    if (bucket) bucket.push(line);
+    else index.set(key, [line]);
+  };
+  for (const line of lines) {
+    const first = line.text.match(LEADING_WORD)[0];
+    add(first, line);
+    if (BULLET.test(line.text)) {
+      const afterBullet = line.text.slice(2).match(LEADING_WORD)[0];
+      if (afterBullet !== first) add(afterBullet, line);
+    }
+  }
+  return index;
+}
+
+// Skips lines already examined as assigned so each scan starts at the first
+// line that can still match.
+function createScan(lines) {
+  const next = new Int32Array(lines.length + 1);
+  for (let index = 0; index <= lines.length; index += 1) next[index] = index;
+  const find = (start) => {
+    let index = start;
+    while (next[index] !== index) {
+      next[index] = next[next[index]];
+      index = next[index];
+    }
+    return index;
+  };
+  return { lines, find, remove: (index) => { next[index] = index + 1; } };
+}
+
+export function evaluateRecordBoundaries(
+  candidateText,
+  records = [],
+  { requirePrefix = false, maxLineChecks = MAX_RECORD_LINE_CHECKS } = {},
+) {
   const lines = nonEmptyLines(candidateText);
   const assigned = [];
+  const assignedLines = new Set();
   const errors = [];
   const results = [];
+  const allLines = createScan(lines);
+  const scans = new Map();
+  let leadingWordIndex = null;
+  let lineChecks = 0;
+  let limitExceeded = false;
+
+  // A prefixed record whose first token has no whitespace is followed by
+  // whitespace, so it can only match a line whose leading word (at the line
+  // start or after a bullet) is exactly that token.
+  const scanFor = (tokens) => {
+    if (!requirePrefix || tokens.length < 2 || /\s/u.test(tokens[0])) return allLines;
+    leadingWordIndex ??= indexByLeadingWord(lines);
+    let scan = scans.get(tokens[0]);
+    if (!scan) {
+      scan = createScan(leadingWordIndex.get(tokens[0]) ?? []);
+      scans.set(tokens[0], scan);
+    }
+    return scan;
+  };
 
   for (const record of records) {
     const tokens = recordTokens(record);
     const label = tokens.join(" ");
-    const prefix = requirePrefix
-      ? new RegExp(`^(?:[-*+] )?${tokens.map(escapeRegExp).join("\\s+")}(?![\\w.-])`, "u")
-      : null;
     if (tokens.length === 0) {
       results.push({ label, line: null, error: null });
       continue;
     }
+    const prefix = requirePrefix
+      ? new RegExp(`^(?:[-*+] )?${tokens.map(escapeRegExp).join("\\s+")}(?![\\w.-])`, "u")
+      : null;
+    const patterns = tokens.map(tokenPattern);
+    const scan = scanFor(tokens);
     let found = -1;
-    for (const line of lines) {
-      if (assigned.includes(line.lineNumber)) continue;
-      if (prefix && !prefix.test(line.text)) continue;
-      if (tokens.every((token) => lineHasToken(line.text, token))) {
-        found = line.lineNumber;
+    let foundIndex = -1;
+    for (let index = scan.find(0); index < scan.lines.length; index = scan.find(index + 1)) {
+      const line = scan.lines[index];
+      if (assignedLines.has(line.lineNumber)) {
+        scan.remove(index);
+        continue;
+      }
+      lineChecks += 1;
+      if (lineChecks > maxLineChecks) {
+        limitExceeded = true;
         break;
       }
+      if (prefix && !prefix.test(line.text)) continue;
+      if (patterns.every((pattern) => pattern.test(line.text))) {
+        found = line.lineNumber;
+        foundIndex = index;
+        break;
+      }
+    }
+    if (limitExceeded) {
+      const error =
+        `Record boundary comparison exceeded its limit of ${maxLineChecks} line checks before ${label} was matched; ` +
+        "split very long record runs or reconcile the change deliberately.";
+      errors.push(error);
+      results.push({ label, line: null, error });
+      break;
     }
     if (found === -1) {
       const error = `Record does not survive on its own line: ${label}`;
@@ -77,10 +167,12 @@ export function evaluateRecordBoundaries(candidateText, records = [], { requireP
       continue;
     }
     assigned.push(found);
+    assignedLines.add(found);
+    scan.remove(foundIndex);
     results.push({ label, line: found, error: null });
   }
 
-  return { ok: errors.length === 0, assigned, errors, results };
+  return { ok: errors.length === 0, assigned, errors, results, limitExceeded };
 }
 
 export function evaluateSemanticProperties(sourceText, candidateText, properties = {}) {
